@@ -1,177 +1,181 @@
-exports.repo = "hugo529100/hfs-WebSocket"
-exports.version = 1.2
+'use strict'
+
+// In-process WebSocket relay. It uses the ws module already bundled with HFS,
+// so no child process, Python installation, or platform-specific executable is needed.
+exports.repo = 'hugo529100/hfs-WebSocket'
+exports.version = 2.2
 exports.apiRequired = 12
-exports.description = "Standalone WebSocket server manager"
+exports.description = 'In-process WebSocket relay (Windows/Linux, no external executable)'
 
 exports.config = {
   port: {
     type: 'number',
     defaultValue: 8123,
-    label: 'Port number'
+    label: 'Port number',
+    helperText: 'TCP port for WebSocket clients. Kept at 8123 for MusicBroadcast/WalkieTalkie compatibility.'
   },
   debugMode: {
     type: 'boolean',
     defaultValue: false,
     label: 'Debug mode'
-  },
-  autoRestartInterval: {
-    type: 'number',
-    defaultValue: 1800,
-    label: 'Auto-restart interval (seconds)',
-    helperText: 'Set to 0 to disable auto-restart'
   }
 }
 
-let wsProcess = null
-let restartTimer = null
+// Same inactivity window as the old ws_server_pure.py.
+const CONTROLLER_TIMEOUT_MS = 5000
+const WS_OPEN = 1
 
 exports.init = api => {
-  const { spawn, spawnSync } = api.require('child_process')
-  const os = api.require('os')
-  const path = api.require('path')
-  const fs = api.require('fs')
+  const { WebSocketServer } = api.require('ws')
+  const debugMode = api.getConfig('debugMode') === true
+  const configuredPort = Number(api.getConfig('port'))
+  const port = Number.isInteger(configuredPort) && configuredPort > 0 && configuredPort <= 65535
+    ? configuredPort
+    : 8123
+  const host = '0.0.0.0'
 
-  // 直接使用插件的 public 文件夹中的 ws_server.exe（完整路径）
-  const getWsExePath = () => {
-    const pluginDir = __dirname
-    const publicPath = path.join(pluginDir, 'public', 'ws_server.exe')
-    if (fs.existsSync(publicPath)) {
-      return publicPath
-    }
-    // 备用：检查插件根目录
-    const rootPath = path.join(pluginDir, 'ws_server.exe')
-    if (fs.existsSync(rootPath)) {
-      return rootPath
-    }
-    return null
+  /** @type {Set<import('ws').WebSocket>} */
+  const clients = new Set()
+  /** Connection address fallback used when a JSON message has no senderId. */
+  const clientIds = new WeakMap()
+  const lastActivity = new Map()
+  let controllerId = null
+  let wss = null
+  let stopped = false
+
+  const debug = (...args) => {
+    if (debugMode) api.log('[WebSocket]', ...args)
   }
 
-  const startServer = () => {
-    const exePath = getWsExePath()
-    const port = String(api.getConfig('port') || 8123)
-    const host = '0.0.0.0'
-    const debugMode = api.getConfig('debugMode') || false
-    const restartInterval = (api.getConfig('autoRestartInterval') || 1800) * 1000
+  function fallbackId(ws) {
+    let id = clientIds.get(ws)
+    if (!id) {
+      const socket = ws._socket
+      id = `${socket?.remoteAddress || 'unknown'}:${socket?.remotePort || '?'}`
+      clientIds.set(ws, id)
+    }
+    return id
+  }
 
-    if (!exePath) {
-      api.log('错误: 未找到 ws_server.exe，请确认已放置在插件的 public 文件夹内')
+  function dropClient(ws, reason) {
+    if (!clients.delete(ws)) return
+    try { ws.terminate() } catch {}
+    debug(`client disconnected (${reason}); ${clients.size} remaining`)
+  }
+
+  function broadcast(sender, text) {
+    for (const client of [...clients]) {
+      if (client === sender) continue
+      if (client.readyState !== WS_OPEN) {
+        clients.delete(client)
+        continue
+      }
+      try {
+        client.send(text, { binary: false }, error => {
+          if (error) dropClient(client, 'send failed')
+        })
+      } catch (error) {
+        dropClient(client, 'send threw')
+      }
+    }
+  }
+
+  function onMessage(ws, raw, isBinary) {
+    if (stopped || isBinary) return
+
+    let text
+    try {
+      text = Buffer.isBuffer(raw)
+        ? raw.toString('utf8')
+        : Array.isArray(raw)
+          ? Buffer.concat(raw).toString('utf8')
+          : Buffer.from(raw).toString('utf8')
+    } catch {
       return
     }
 
-    const exeName = path.basename(exePath).replace(/\.exe$/i, '')
-
-    const killExistingProcesses = () => {
-      try {
-        if (os.platform() === 'win32') {
-          spawnSync('taskkill', ['/IM', `${exeName}.exe`, '/F', '/T', '/FI', 'STATUS eq RUNNING'], {
-            windowsHide: true,
-            stdio: 'ignore'
-          })
-          if (debugMode) {
-            api.log(`已终止Windows进程: ${exeName}.exe`)
-          }
-          spawnSync('timeout', ['/T', '1'], { windowsHide: true })
-        } else {
-          spawnSync('pkill', ['-f', exeName], {
-            stdio: 'ignore'
-          })
-          if (debugMode) {
-            api.log(`已终止Unix进程: ${exeName}`)
-          }
-        }
-      } catch (e) {
-        if (debugMode) {
-          api.log('没有需要终止的进程:', e.message)
-        }
-      }
+    let message
+    try {
+      message = JSON.parse(text)
+    } catch {
+      debug('ignored invalid JSON message')
+      return
+    }
+    if (!message || typeof message !== 'object' || Array.isArray(message)) {
+      debug('ignored non-object JSON message')
+      return
     }
 
-    killExistingProcesses()
+    const senderId = Object.prototype.hasOwnProperty.call(message, 'senderId')
+      ? message.senderId
+      : fallbackId(ws)
+    if (senderId !== null && typeof senderId === 'object') {
+      debug('ignored message with invalid senderId')
+      return
+    }
 
-    try {
-      const args = ['--port', port, '--host', host]
+    const now = Date.now()
+    lastActivity.set(senderId, now)
 
-      if (debugMode) {
-        api.log('启动WebSocket服务器:', exePath, args.join(' '))
-      }
+    // Expire lazily, just like the original relay.
+    if (controllerId !== null && now - (lastActivity.get(controllerId) ?? 0) > CONTROLLER_TIMEOUT_MS) {
+      debug(`controller ${String(controllerId)} expired`)
+      controllerId = null
+    }
 
-      const options = {
-        detached: true,
-        windowsHide: true,
-        stdio: debugMode ? 'inherit' : 'ignore'
-      }
-
-      if (os.platform() === 'win32') {
-        options.creationflags = 0x08000000
-      }
-
-      wsProcess = spawn(exePath, args, options)
-
-      if (restartInterval > 0) {
-        if (restartTimer) clearTimeout(restartTimer)
-        restartTimer = setTimeout(() => {
-          if (debugMode) api.log('定期重启WebSocket服务器...')
-          killExistingProcesses()
-          startServer()
-        }, restartInterval)
-      }
-
-      if (debugMode) {
-        api.log(`WebSocket服务器已启动: ws://${host}:${port}`)
-        api.log(`进程PID: ${wsProcess.pid}`)
-      }
-
-      wsProcess.on('exit', (code) => {
-        if (debugMode) {
-          api.log(`WebSocket服务器已退出，代码: ${code}`)
-        }
-        wsProcess = null
-      })
-
-      wsProcess.on('error', (err) => {
-        api.log('WebSocket服务器启动错误:', err.message)
-        wsProcess = null
-      })
-
-    } catch (err) {
-      api.log('WebSocket启动失败:', err.message || err)
+    if (controllerId === null || controllerId === senderId) {
+      if (controllerId !== senderId) debug(`controller is now ${String(senderId)}`)
+      controllerId = senderId
+      broadcast(ws, text)
     }
   }
 
-  startServer()
+  try {
+    wss = new WebSocketServer({
+      port,
+      host,
+      perMessageDeflate: false
+    })
+
+    wss.on('connection', ws => {
+      if (stopped) {
+        try { ws.terminate() } catch {}
+        return
+      }
+      clients.add(ws)
+      debug(`client connected (${clients.size} total)`)
+      ws.on('message', (data, isBinary) => onMessage(ws, data, isBinary))
+      ws.on('close', () => {
+        if (clients.delete(ws)) debug(`client disconnected; ${clients.size} remaining`)
+      })
+      ws.on('error', () => {
+        if (clients.delete(ws)) debug(`client error; ${clients.size} remaining`)
+      })
+    })
+    wss.on('listening', () => debug(`in-process relay listening on ws://${host}:${port}`))
+    wss.on('error', error => {
+      debug(`Server error on ${host}:${port}: ${error?.message || error}`)
+    })
+    debug(`starting in-process relay on ws://${host}:${port}`)
+  } catch (error) {
+    wss = null
+    debug(`Failed to start in-process relay on ${host}:${port}: ${error?.message || error}`)
+  }
 
   return {
-    unload() {
-      if (restartTimer) clearTimeout(restartTimer)
-
-      if (wsProcess) {
-        const debugMode = api.getConfig('debugMode') || false
-        if (debugMode) {
-          api.log('正在停止WebSocket服务器...')
-        }
-        try {
-          const exePath = getWsExePath()
-          const exeName = exePath
-            ? path.basename(exePath).replace(/\.exe$/i, '')
-            : 'ws_server'
-
-          if (os.platform() === 'win32') {
-            spawnSync('taskkill', ['/IM', `${exeName}.exe`, '/F', '/T'], {
-              windowsHide: true,
-              stdio: 'ignore'
-            })
-          } else {
-            spawnSync('pkill', ['-f', exeName], {
-              stdio: 'ignore'
-            })
-          }
-        } catch (e) {
-          if (debugMode) {
-            api.log('停止服务器时出错:', e.message)
-          }
-        }
-        wsProcess = null
+    async unload() {
+      stopped = true
+      const sockets = [...clients]
+      clients.clear()
+      for (const ws of sockets) {
+        try { ws.terminate() } catch {}
       }
+      lastActivity.clear()
+      const closing = wss
+      wss = null
+      if (closing) await new Promise(resolve => {
+        try { closing.close(() => resolve()) } catch { resolve() }
+      })
     }
   }
 }
